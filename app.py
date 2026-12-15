@@ -1,40 +1,50 @@
 
 import os
 import secrets
+from pathlib import Path
+from typing import Literal
 
 from dotenv import load_dotenv
 
-from fastapi import (
-    FastAPI,
-    HTTPException,
-    Depends
-)
-
-from fastapi.security import (
-    HTTPBearer,
-    HTTPAuthorizationCredentials
-)
+from fastapi import FastAPI, Depends, HTTPException, status
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
 from pydantic import BaseModel, Field
-from typing import Literal
 
 from rag_pipeline import get_answer
 
 
-# ==========================================
-# 1. ENVIRONMENT CONFIGURATION
-# ==========================================
+# ==================================================
+# 1. CONFIGURATION
+# ==================================================
 
-load_dotenv()
+BASE_DIR = Path(__file__).resolve().parent
+
+load_dotenv(BASE_DIR / ".env")
 
 ADMIN_API_TOKEN = os.getenv("ADMIN_API_TOKEN")
+CUSTOMER_API_TOKEN = os.getenv("CUSTOMER_API_TOKEN")
 
-security = HTTPBearer()
+
+# ==================================================
+# 2. FASTAPI INITIALIZATION
+# ==================================================
+
+app = FastAPI(
+    title="VivPay Role-Based RAG API",
+    description=(
+        "Role-based AI assistant for VivPay "
+        "Admin and Customer documentation."
+    ),
+    version="1.0.0"
+)
+
+security = HTTPBearer(auto_error=False)
 
 
-# ==========================================
-# 2. REQUEST MODELS
-# ==========================================
+# ==================================================
+# 3. REQUEST MODELS
+# ==================================================
 
 class ChatMessage(BaseModel):
 
@@ -42,7 +52,7 @@ class ChatMessage(BaseModel):
 
     content: str = Field(
         min_length=1,
-        max_length=4000
+        max_length=5000
     )
 
 
@@ -59,53 +69,74 @@ class ChatRequest(BaseModel):
     )
 
 
-# ==========================================
-# 3. AUTHENTICATION
-# ==========================================
+# ==================================================
+# 4. ROLE-BASED AUTHENTICATION
+# ==================================================
 
-def verify_admin(
-    credentials: HTTPAuthorizationCredentials = Depends(security)
-):
+def verify_role(role):
 
-    if not ADMIN_API_TOKEN:
+    if role == "admin":
+        expected_token = ADMIN_API_TOKEN
+
+    elif role == "customer":
+        expected_token = CUSTOMER_API_TOKEN
+
+    else:
         raise HTTPException(
-            status_code=500,
-            detail="Admin API token is not configured."
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid user role."
         )
 
-    if not secrets.compare_digest(
-        credentials.credentials,
-        ADMIN_API_TOKEN
+    # Do not allow access if the token is not configured.
+    if not expected_token:
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"{role.upper()} API token is not configured."
+        )
+
+    def authentication_dependency(
+        credentials: HTTPAuthorizationCredentials = Depends(security)
     ):
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid authentication token."
-        )
 
-    return "admin"
+        if credentials is None:
+
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication token is required.",
+                headers={"WWW-Authenticate": "Bearer"}
+            )
+
+        supplied_token = credentials.credentials
+
+        if not secrets.compare_digest(
+            supplied_token,
+            expected_token
+        ):
+
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid authentication token.",
+                headers={"WWW-Authenticate": "Bearer"}
+            )
+
+        return role
+
+    return authentication_dependency
 
 
-# ==========================================
-# 4. INITIALIZE FASTAPI
-# ==========================================
-
-app = FastAPI(
-    title="VivPay Role-Based RAG API",
-    description="AI Financial Operations and Customer Service Platform",
-    version="2.0.0"
-)
-
-
-# ==========================================
+# ==================================================
 # 5. HEALTH CHECK
-# ==========================================
+# ==================================================
 
 @app.get("/")
-def home():
+def root():
 
     return {
-        "message": "Welcome to VivPay Role-Based RAG API",
-        "status": "running"
+        "project": "VivPay",
+        "message": "VivPay Role-Based RAG API is running.",
+        "status": "healthy",
+        "version": "1.0.0"
     }
 
 
@@ -114,114 +145,124 @@ def health_check():
 
     return {
         "status": "healthy",
-        "application": "VivPay RAG"
+        "service": "VivPay RAG API"
     }
 
 
-@app.get("/customer/statement/status")
-def statement_status():
-
-    return {
-        "feature": "Bank Statement RAG",
-        "status": "ready",
-        "supported_formats": ["PDF", "CSV", "XLSX"],
-        "storage": "In-memory processing"
-    }
-
-
-# ==========================================
-# 6. COMMON CHAT FUNCTION
-# ==========================================
+# ==================================================
+# 6. COMMON CHAT PROCESSING
+# ==================================================
 
 def process_question(role, request):
 
-    try:
+    question = request.question.strip()
 
-        history = [
-            message.model_dump()
-            for message in request.chat_history
-        ]
+    if not question:
+
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Question cannot be empty."
+        )
+
+    # Convert Pydantic message objects into dictionaries.
+    chat_history = [
+        message.model_dump()
+        for message in request.chat_history
+    ]
+
+    try:
 
         result = get_answer(
             role=role,
-            question=request.question,
-            chat_history=history
+            question=question,
+            chat_history=chat_history
         )
+
+        if not isinstance(result, dict):
+
+            raise RuntimeError(
+                "Unexpected response from the RAG pipeline."
+            )
+
+        if result.get("error"):
+
+            raise RuntimeError(
+                result["error"]
+            )
 
         return {
             "role": role,
-            "question": request.question,
-            "answer": result["answer"],
-            "sources": result["sources"]
+            "question": question,
+            "answer": result.get(
+                "answer",
+                "No answer was generated."
+            ),
+            "sources": result.get(
+                "sources",
+                []
+            )
         }
-
-    except ValueError as error:
-
-        raise HTTPException(
-            status_code=400,
-            detail=str(error)
-        )
 
     except Exception as error:
 
-        print("RAG Error:", str(error))
+        print(
+            f"[API ERROR] {role.upper()}: "
+            f"{type(error).__name__}: {error}"
+        )
 
         raise HTTPException(
-            status_code=500,
-            detail="Unable to generate an answer."
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="VivPay could not process the question."
         )
 
 
-# ==========================================
-# 7. ADMIN CHAT
-# ==========================================
+# ==================================================
+# 7. ADMIN CHAT ENDPOINT
+# ==================================================
 
 @app.post("/admin/chat")
 def admin_chat(
     request: ChatRequest,
-    role: str = Depends(verify_admin)
+    authenticated_role: str = Depends(
+        verify_role("admin")
+    )
 ):
 
     return process_question(
-        role="admin",
+        role=authenticated_role,
         request=request
     )
 
 
-# ==========================================
-# 8. CUSTOMER CHAT
-# ==========================================
+# ==================================================
+# 8. CUSTOMER CHAT ENDPOINT
+# ==================================================
 
 @app.post("/customer/chat")
-def customer_chat(request: ChatRequest):
+def customer_chat(
+    request: ChatRequest,
+    authenticated_role: str = Depends(
+        verify_role("customer")
+    )
+):
 
     return process_question(
-        role="customer",
+        role=authenticated_role,
         request=request
     )
 
 
-# ==========================================
-# 9. API INFORMATION
-# ==========================================
+# ==================================================
+# 9. RUN DIRECTLY
+# ==================================================
 
-@app.get("/api-info")
-def api_info():
+if __name__ == "__main__":
 
-    return {
-        "project": "VivPay",
-        "framework": "FastAPI",
-        "llm": "Groq",
-        "vector_database": "FAISS",
-        "embedding_model": "all-MiniLM-L6-v2",
-        "features": [
-            "Admin RAG",
-            "Customer RAG",
-            "Conversation History"
-        ],
-        "endpoints": [
-            "/admin/chat",
-            "/customer/chat",
-            "/health"
-        ]
-    }
+    import uvicorn
+
+    uvicorn.run(
+        "app:app",
+        host="127.0.0.1",
+        port=8000,
+        reload=True
+    )

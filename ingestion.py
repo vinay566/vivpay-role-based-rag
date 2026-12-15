@@ -1,225 +1,373 @@
 
-import os
+import re
+import json
 from pathlib import Path
+from datetime import date
 
-from langchain_community.document_loaders import (
-    TextLoader,
-    PyPDFLoader
-)
-
+from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-
 from langchain_community.embeddings.fastembed import FastEmbedEmbeddings
-
 from langchain_community.vectorstores import FAISS
 
 
-# ==========================================
-# 1. PROJECT PATHS
-# ==========================================
+# ==================================================
+# 1. PROJECT CONFIGURATION
+# ==================================================
 
 BASE_DIR = Path(__file__).resolve().parent
 
-ADMIN_FOLDER = BASE_DIR / "data" / "admin"
-CUSTOMER_FOLDER = BASE_DIR / "data" / "customer"
+DATA_DIR = BASE_DIR / "data"
+VECTORSTORE_DIR = BASE_DIR / "vectorstore"
 
-VECTOR_FOLDER = BASE_DIR / "vectorstore"
+CHUNK_SIZE = 800
+CHUNK_OVERLAP = 120
+
+EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+
+# Use the actual date on which you run ingestion.
+# This is a collection date, not a claimed publication date.
+COLLECTION_DATE = date.today().isoformat()
+
+ROLE_FOLDERS = {
+    "admin": DATA_DIR / "admin",
+    "customer": DATA_DIR / "customer",
+}
 
 
-# ==========================================
-# 2. LOAD DOCUMENTS
-# ==========================================
+# ==================================================
+# 2. INITIALIZE EMBEDDINGS
+# ==================================================
 
-def load_documents(folder_path, role):
+embeddings = FastEmbedEmbeddings(
+    model_name=EMBEDDING_MODEL
+)
+
+
+# ==================================================
+# 3. TEXT CLEANING
+# ==================================================
+
+def clean_text(text):
+    """
+    Normalize whitespace and remove unwanted control characters.
+    Preserve meaningful paragraph breaks.
+    """
+
+    original_text = text or ""
+
+    cleaned_text = original_text.replace("\r\n", "\n")
+    cleaned_text = cleaned_text.replace("\r", "\n")
+
+    # Remove control characters except newline and tab.
+    cleaned_text = re.sub(
+        r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]",
+        "",
+        cleaned_text
+    )
+
+    # Normalize spaces and tabs.
+    cleaned_text = re.sub(
+        r"[ \t]+",
+        " ",
+        cleaned_text
+    )
+
+    # Remove spaces around line breaks.
+    cleaned_text = re.sub(
+        r" *\n *",
+        "\n",
+        cleaned_text
+    )
+
+    # Reduce excessive blank lines.
+    cleaned_text = re.sub(
+        r"\n{3,}",
+        "\n\n",
+        cleaned_text
+    )
+
+    cleaned_text = cleaned_text.strip()
+
+    return original_text, cleaned_text
+
+
+# ==================================================
+# 4. LOAD AND CLEAN DOCUMENTS
+# ==================================================
+
+def load_documents(role, folder):
 
     documents = []
 
-    if not folder_path.exists():
-        raise FileNotFoundError(
-            f"Folder not found: {folder_path}"
-        )
+    before_chars = 0
+    after_chars = 0
 
-    for file in folder_path.rglob("*"):
+    seen_content = set()
 
-        if not file.is_file():
+    if not folder.exists():
+        print(f"[WARNING] Folder not found: {folder}")
+        return documents, before_chars, after_chars
+
+    files = sorted(folder.rglob("*"))
+
+    for file_path in files:
+
+        if not file_path.is_file():
             continue
 
-        extension = file.suffix.lower()
+        if file_path.suffix.lower() not in [".txt", ".pdf"]:
+            continue
 
         try:
 
-            if extension == ".txt":
+            # Load TXT documents.
+            if file_path.suffix.lower() == ".txt":
 
-                loader = TextLoader(
-                    str(file),
-                    encoding="utf-8"
+                raw_text = file_path.read_text(
+                    encoding="utf-8-sig"
                 )
 
-            elif extension == ".pdf":
+                pages = [
+                    Document(page_content=raw_text)
+                ]
 
-                loader = PyPDFLoader(str(file))
-
+            # Load PDF documents.
             else:
-                continue
 
-            loaded_docs = loader.load()
+                from langchain_community.document_loaders import PyPDFLoader
 
-            for doc in loaded_docs:
+                loader = PyPDFLoader(str(file_path))
+                pages = loader.load()
 
-                doc.metadata["role"] = role
-                doc.metadata["source"] = file.name
+            for page_number, page in enumerate(pages):
 
-            documents.extend(loaded_docs)
+                original_text, cleaned_text = clean_text(
+                    page.page_content
+                )
 
-            print(f"Loaded: {file.name}")
+                before_chars += len(original_text)
+                after_chars += len(cleaned_text)
+
+                if not cleaned_text:
+                    print(
+                        f"[SKIPPED] Empty document/page: "
+                        f"{file_path.name}"
+                    )
+                    continue
+
+                # Duplicate detection within the same role.
+                content_hash = cleaned_text.casefold()
+
+                if content_hash in seen_content:
+                    print(
+                        f"[SKIPPED] Duplicate content: "
+                        f"{file_path.name}"
+                    )
+                    continue
+
+                seen_content.add(content_hash)
+
+                category = file_path.stem.lower()
+
+                metadata = {
+                    "source": file_path.name,
+                    "date": COLLECTION_DATE,
+                    "category": category,
+                    "role": role,
+                    "page": page_number + 1,
+                    "date_type": "collection_date"
+                }
+
+                documents.append(
+                    Document(
+                        page_content=cleaned_text,
+                        metadata=metadata
+                    )
+                )
+
+                print(
+                    f"[LOADED] {file_path.name} "
+                    f"| Role: {role}"
+                )
 
         except Exception as error:
 
-            raise RuntimeError(
-                f"Failed to load {file.name}: {error}"
-            ) from error
+            print(
+                f"[ERROR] Could not load {file_path.name}: {error}"
+            )
 
-    return documents
+    return documents, before_chars, after_chars
 
 
-# ==========================================
-# 3. SPLIT DOCUMENTS INTO CHUNKS
-# ==========================================
+# ==================================================
+# 5. SPLIT DOCUMENTS INTO CHUNKS
+# ==================================================
 
 def split_documents(documents):
 
     splitter = RecursiveCharacterTextSplitter(
-        chunk_size=800,
-        chunk_overlap=120
+        chunk_size=CHUNK_SIZE,
+        chunk_overlap=CHUNK_OVERLAP,
+        separators=["\n\n", "\n", ". ", " ", ""]
     )
 
     chunks = splitter.split_documents(documents)
 
+    # Validate required metadata.
+    required_fields = [
+        "source",
+        "date",
+        "category",
+        "role"
+    ]
+
+    for index, chunk in enumerate(chunks):
+
+        for field in required_fields:
+
+            if not chunk.metadata.get(field):
+                raise ValueError(
+                    f"Missing metadata '{field}' "
+                    f"in chunk {index}"
+                )
+
     return chunks
 
 
-# ==========================================
-# 4. CREATE EMBEDDINGS
-# ==========================================
+# ==================================================
+# 6. SAVE ROLE-SPECIFIC FAISS INDEX
+# ==================================================
 
-def create_embeddings():
-
-    print("\nLoading FastEmbed model...")
-
-    embeddings = FastEmbedEmbeddings(
-        model_name="sentence-transformers/all-MiniLM-L6-v2"
-    )
-
-    print("FastEmbed model loaded successfully!")
-
-    return embeddings
-
-
-# ==========================================
-# 5. CREATE FAISS VECTOR DATABASE
-# ==========================================
-
-def create_vectorstore(chunks, embeddings, role):
+def save_vectorstore(chunks, role):
 
     if not chunks:
-
-        raise ValueError(
-            f"No document chunks available for {role}"
+        print(
+            f"[WARNING] No chunks available for {role}. "
+            "Index was not created."
         )
+        return None
 
-    vectorstore = FAISS.from_documents(
-        documents=chunks,
-        embedding=embeddings
-    )
+    output_dir = VECTORSTORE_DIR / role
 
-    save_path = VECTOR_FOLDER / role
-
-    save_path.mkdir(
+    output_dir.mkdir(
         parents=True,
         exist_ok=True
     )
 
-    vectorstore.save_local(str(save_path))
+    vectorstore = FAISS.from_documents(
+        chunks,
+        embeddings
+    )
 
-    print(f"\n{role.upper()} vector database created!")
-    print(f"Location: {save_path}")
-    print(f"Stored chunks: {len(chunks)}")
+    vectorstore.save_local(
+        str(output_dir)
+    )
+
+    print(
+        f"[SUCCESS] {role.upper()} FAISS index saved."
+    )
 
     return vectorstore
 
 
-# ==========================================
-# 6. MAIN EXECUTION
-# ==========================================
+# ==================================================
+# 7. DISPLAY METADATA SAMPLE
+# ==================================================
+
+def display_sample_chunk(chunks, role):
+
+    if not chunks:
+        return
+
+    print(f"\n{role.upper()} SAMPLE CHUNK")
+
+    print("-" * 50)
+
+    print(chunks[0].page_content[:300])
+
+    print("\nMETADATA:")
+
+    print(
+        json.dumps(
+            chunks[0].metadata,
+            indent=4
+        )
+    )
+
+
+# ==================================================
+# 8. MAIN INGESTION PROCESS
+# ==================================================
 
 def main():
 
-    print("\n================================")
-    print(" VIVPAY ROLE-BASED RAG SYSTEM")
-    print(" DOCUMENT INGESTION")
-    print("================================\n")
+    print("\n====================================")
+    print("       VIVPAY DOCUMENT INGESTION")
+    print("====================================")
 
-    # Load Admin documents
-    print("1. Loading Admin documents...")
+    print(f"Collection date: {COLLECTION_DATE}")
+    print(f"Chunk size: {CHUNK_SIZE}")
+    print(f"Chunk overlap: {CHUNK_OVERLAP}")
 
-    admin_docs = load_documents(
-        ADMIN_FOLDER,
-        "admin"
-    )
+    summary = {}
 
-    # Load Customer documents
-    print("\n2. Loading Customer documents...")
+    for role, folder in ROLE_FOLDERS.items():
 
-    customer_docs = load_documents(
-        CUSTOMER_FOLDER,
-        "customer"
-    )
+        print(f"\n\nPROCESSING ROLE: {role.upper()}")
 
-    print("\nDocument count:")
-    print("Admin:", len(admin_docs))
-    print("Customer:", len(customer_docs))
+        print("-" * 50)
 
-    if not admin_docs or not customer_docs:
-
-        raise ValueError(
-            "Both Admin and Customer folders must contain documents."
+        documents, before_chars, after_chars = load_documents(
+            role,
+            folder
         )
 
-    # Split documents
-    print("\n3. Splitting documents...")
+        chunks = split_documents(documents)
 
-    admin_chunks = split_documents(admin_docs)
-    customer_chunks = split_documents(customer_docs)
+        if chunks:
+            save_vectorstore(chunks, role)
+            display_sample_chunk(chunks, role)
 
-    print("Admin chunks:", len(admin_chunks))
-    print("Customer chunks:", len(customer_chunks))
+        reduction = before_chars - after_chars
 
-    # Create embeddings
-    print("\n4. Creating embeddings...")
+        reduction_percentage = (
+            (reduction / before_chars) * 100
+            if before_chars > 0 else 0
+        )
 
-    embeddings = create_embeddings()
+        summary[role] = {
+            "documents_loaded": len(documents),
+            "chunks_created": len(chunks),
+            "characters_before_cleaning": before_chars,
+            "characters_after_cleaning": after_chars,
+            "characters_removed": reduction,
+            "reduction_percentage": round(
+                reduction_percentage,
+                2
+            )
+        }
 
-    # Create Admin vector store
-    print("\n5. Creating Admin vector database...")
+    print("\n====================================")
+    print("          INGESTION SUMMARY")
+    print("====================================")
 
-    create_vectorstore(
-        admin_chunks,
-        embeddings,
-        "admin"
+    print(
+        json.dumps(
+            summary,
+            indent=4
+        )
     )
 
-    # Create Customer vector store
-    print("\n6. Creating Customer vector database...")
+    report_path = BASE_DIR / "ingestion_report.json"
 
-    create_vectorstore(
-        customer_chunks,
-        embeddings,
-        "customer"
+    report_path.write_text(
+        json.dumps(summary, indent=4),
+        encoding="utf-8"
     )
 
-    print("\n================================")
-    print(" DAY 1 INGESTION COMPLETED!")
-    print("================================")
+    print(f"\nReport saved: {report_path}")
+
+    print("\nINGESTION COMPLETED.")
 
 
 if __name__ == "__main__":
